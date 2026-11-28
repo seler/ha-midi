@@ -4,22 +4,39 @@
 mqtt:
   # MQTT broker settings - typical Home Assistant defaults
   broker: "homeassistant.local"    # Default Home Assistant hostname (or use IP like "192.168.1.100")
-  port: 1883                       # Default MQTT port (use 8883 for TLS)
+  port: 1883                       # Default MQTT port (use 8883 with tls: true)
+  tls: false                       # Connect with TLS and verify the broker certificate
   username: ""                     # Leave empty if no authentication required
   password: ""                     # Leave empty if no authentication required
   client_id: "ha-midi-bridge"      # Unique client ID for this bridge
   discovery_prefix: "homeassistant" # Default Home Assistant discovery prefix
+  retain_state: true               # Retain control state topics (set false to avoid replaying old positions on automation reload)
 
 midi:
   # MIDI device settings
   auto_connect: true                # Automatically connect to MIDI devices
-  reconnect_interval: 5s            # How often to check device status (lightweight)
-  port_scan_interval: 30s          # How often to refresh MIDI ports from ALSA (resource-intensive)
-                                   # Increase if you get "Cannot allocate memory" errors
+  reconnect_interval: 5s            # How often to check for added or removed devices.
+                                    # On Linux this reads /proc/asound/seq/clients and costs nothing.
+  port_scan_interval: 30s           # Full port enumeration interval, used only where
+                                    # /proc/asound/seq/clients is unavailable. Each enumeration
+                                    # creates an ALSA client, so keep this long.
 
   # Light control method for MIDI device LEDs/buttons
   # Most devices work with "multi" which tries all methods
-  light_off_method: "multi"         # Options: "note_off", "velocity_zero", "velocity_one", "multi"
+  light_off_method: "velocity_zero"         # Options: "note_off", "velocity_zero", "velocity_one", "multi"
+
+  # Ports to skip. A port is skipped when its name contains any of these
+  # strings, compared without case. The bridge always skips its own RtMidi
+  # ports, "Midi Through" and the ALSA "System" client.
+  #
+  # The M-VAVE SMC-Mixer exposes two ports, Master and Private, that carry the
+  # same controls. Listening to both reports every control twice, so skip Private.
+  ignore_ports:
+    - "SMC-Mixer-Private"
+
+  # Publish a "chord" sensor per channel. It repeats the held notes that the
+  # note entities already carry, so leave it off unless a dashboard uses it.
+  chord_sensors: false
 
   # Debug mode - set to true to see all MIDI messages in logs
   debug_mode: false

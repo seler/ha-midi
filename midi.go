@@ -2,9 +2,12 @@ package main
 
 import (
 	"fmt"
+	"regexp"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -13,35 +16,165 @@ import (
 	_ "gitlab.com/gomidi/midi/v2/drivers/rtmididrv" // autoregisters driver
 )
 
+// managedSender pairs an open MIDI output port with its send function.
+type managedSender struct {
+	out  drivers.Out
+	send func(midi.Message) error
+}
+
 // MIDIHandler handles MIDI device connections and events
 type MIDIHandler struct {
-	config         *Config
-	logger         *logrus.Logger
-	mqttClient     *MQTTClient
-	devices        map[string]*MIDIDevice
-	stopFuncs      map[string]func() // Keep track of stop functions for each device
-	mutex          sync.RWMutex
-	stopChan       chan struct{}
-	wg             sync.WaitGroup
-	encoderTimers  map[string]*time.Timer // Track timers for relative encoders
-	lastPortScan   time.Time              // Track when we last got port list to avoid excessive ALSA calls
-	cachedInPorts  []drivers.In           // Cache input ports to reduce ALSA client creation
-	cachedOutPorts []drivers.Out          // Cache output ports to reduce ALSA client creation
-	lastOutScan    time.Time              // Track when we last got output port list
-	activeSenders  map[string]func()      // Track active MIDI senders for cleanup
+	config             *Config
+	logger             *logrus.Logger
+	mqttClient         *MQTTClient
+	devices            map[string]*MIDIDevice
+	stopFuncs          map[string]func()     // Keep track of stop functions for each device
+	inPorts            map[string]drivers.In // Track open input ports for cleanup on disconnect
+	mutex              sync.RWMutex
+	portMutex          sync.Mutex // Protects port caches, fingerprints, and activeSenders
+	timerMutex         sync.Mutex // Protects encoderTimers
+	stopChan           chan struct{}
+	stopOnce           sync.Once
+	wg                 sync.WaitGroup
+	encoderTimers      map[string]*time.Timer // Track timers for relative encoders
+	lastPortScan       time.Time              // Fallback scan timestamp when ALSA procfs is unavailable
+	lastOutScan        time.Time              // Fallback output scan timestamp when ALSA procfs is unavailable
+	lastInFingerprint  string                 // Last /proc/asound/seq/clients fingerprint for input ports
+	lastOutFingerprint string                 // Last /proc/asound/seq/clients fingerprint for output ports
+	cachedInPorts      []drivers.In           // Cache input ports: each enumeration creates an ALSA client
+	cachedOutPorts     []drivers.Out          // Cache output ports: each enumeration creates an ALSA client
+	activeSenders      map[string]*managedSender
+	fallbackWarned     map[string]struct{} // Devices already warned about output port fallback
+	onFatal            func(error)
+	fatalOnce          sync.Once
+	cmdQueue           chan mqttCommand // MQTT commands awaiting the worker goroutine
+	lastLoop           atomic.Int64     // Unix nanoseconds of the last device discovery iteration
 }
+
+// mqttCommand is a command message received from Home Assistant.
+type mqttCommand struct {
+	topic   string
+	payload []byte
+}
+
+// commandQueueSize bounds the number of MQTT commands held while the worker
+// is busy. Commands beyond it are dropped so memory stays bounded.
+const commandQueueSize = 256
 
 // NewMIDIHandler creates a new MIDI handler
 func NewMIDIHandler(config *Config, logger *logrus.Logger, mqttClient *MQTTClient) *MIDIHandler {
 	return &MIDIHandler{
-		config:        config,
-		logger:        logger,
-		mqttClient:    mqttClient,
-		devices:       make(map[string]*MIDIDevice),
-		stopFuncs:     make(map[string]func()),
-		stopChan:      make(chan struct{}),
-		encoderTimers: make(map[string]*time.Timer),
-		activeSenders: make(map[string]func()),
+		config:         config,
+		logger:         logger,
+		mqttClient:     mqttClient,
+		devices:        make(map[string]*MIDIDevice),
+		stopFuncs:      make(map[string]func()),
+		inPorts:        make(map[string]drivers.In),
+		stopChan:       make(chan struct{}),
+		encoderTimers:  make(map[string]*time.Timer),
+		activeSenders:  make(map[string]*managedSender),
+		fallbackWarned: make(map[string]struct{}),
+		cmdQueue:       make(chan mqttCommand, commandQueueSize),
+	}
+}
+
+// recoverPanic stops a panic in a callback goroutine from killing the process.
+// Callbacks run on goroutines owned by RtMidi, paho and timers, where an
+// unrecovered panic terminates the whole bridge. Use it as a deferred call.
+func (mh *MIDIHandler) recoverPanic(where string) {
+	if r := recover(); r != nil {
+		mh.logger.WithFields(logrus.Fields{
+			"where": where,
+			"panic": fmt.Sprint(r),
+			"stack": string(debug.Stack()),
+		}).Error("Recovered from panic")
+	}
+}
+
+// EnqueueMQTTMessage queues a command from Home Assistant for the worker
+// goroutine. It never blocks, so the paho message router stays free to process
+// acknowledgements. It returns false when the queue is full or the handler is
+// stopping.
+func (mh *MIDIHandler) EnqueueMQTTMessage(topic string, payload []byte) bool {
+	select {
+	case <-mh.stopChan:
+		return false
+	default:
+	}
+	select {
+	case mh.cmdQueue <- mqttCommand{topic: topic, payload: payload}:
+		return true
+	default:
+		mh.logger.WithField("topic", topic).Warn("MQTT command queue full, dropping command")
+		return false
+	}
+}
+
+// commandWorker processes queued MQTT commands in arrival order.
+func (mh *MIDIHandler) commandWorker() {
+	defer mh.wg.Done()
+	for {
+		select {
+		case <-mh.stopChan:
+			return
+		case cmd := <-mh.cmdQueue:
+			mh.HandleMQTTMessage(cmd.topic, cmd.payload)
+		}
+	}
+}
+
+// Healthy reports whether the discovery loop has made progress within maxAge.
+// A loop stuck on a lock or a blocked driver call stops updating the timestamp.
+func (mh *MIDIHandler) Healthy(maxAge time.Duration) bool {
+	last := mh.lastLoop.Load()
+	if last == 0 {
+		return true // not started yet
+	}
+	return time.Since(time.Unix(0, last)) < maxAge
+}
+
+// SetOnFatal registers a callback invoked on unrecoverable ALSA resource exhaustion.
+func (mh *MIDIHandler) SetOnFatal(fn func(error)) {
+	mh.onFatal = fn
+}
+
+func (mh *MIDIHandler) reportFatal(err error) {
+	if mh.onFatal != nil {
+		mh.fatalOnce.Do(func() {
+			mh.onFatal(err)
+		})
+	}
+}
+
+// OnMQTTReconnect re-subscribes command topics and republishes online status
+// for all registered MIDI devices after the MQTT broker reconnects.
+func (mh *MIDIHandler) OnMQTTReconnect() {
+	defer mh.recoverPanic("OnMQTTReconnect")
+
+	mh.mutex.RLock()
+	registered := make([]*MIDIDevice, 0, len(mh.devices))
+	for _, dev := range mh.devices {
+		dev.mu.Lock()
+		isRegistered := dev.Registered
+		dev.mu.Unlock()
+		if isRegistered {
+			registered = append(registered, dev)
+		}
+	}
+	mh.mutex.RUnlock()
+
+	for _, dev := range registered {
+		if err := mh.mqttClient.Subscribe(dev); err != nil {
+			mh.logger.WithError(err).WithField("device_id", dev.ID).Error("Failed to re-subscribe after MQTT reconnect")
+		}
+		if err := mh.mqttClient.SetDeviceOnline(dev); err != nil {
+			mh.logger.WithError(err).WithField("device_id", dev.ID).Error("Failed to republish online status after MQTT reconnect")
+		}
+		// Republish discovery so entities reappear when the broker lost its
+		// retained messages or Home Assistant announced a restart.
+		if err := mh.mqttClient.PublishDiscovery(dev); err != nil {
+			mh.logger.WithError(err).WithField("device_id", dev.ID).Error("Failed to republish discovery after MQTT reconnect")
+		}
 	}
 }
 
@@ -50,12 +183,11 @@ func (mh *MIDIHandler) Start() error {
 	mh.logger.Info("Starting MIDI handler")
 
 	// Start device discovery
-	mh.wg.Add(1)
-	go mh.deviceDiscoveryLoop()
+	mh.lastLoop.Store(time.Now().UnixNano())
 
-	// Start periodic sender cleanup
-	mh.wg.Add(1)
-	go mh.senderCleanupLoop()
+	mh.wg.Add(2)
+	go mh.deviceDiscoveryLoop()
+	go mh.commandWorker()
 
 	return nil
 }
@@ -64,21 +196,29 @@ func (mh *MIDIHandler) Start() error {
 func (mh *MIDIHandler) Stop() {
 	mh.logger.Info("Stopping MIDI handler")
 
-	close(mh.stopChan)
+	mh.stopOnce.Do(func() {
+		close(mh.stopChan)
+	})
 	mh.wg.Wait()
 
 	// Cancel all active encoder timers
+	mh.timerMutex.Lock()
 	for timerKey, timer := range mh.encoderTimers {
 		timer.Stop()
 		delete(mh.encoderTimers, timerKey)
 	}
+	mh.timerMutex.Unlock()
 
-	// Clean up all active MIDI senders
-	for senderKey, closeFunc := range mh.activeSenders {
+	// Close all active MIDI output senders
+	mh.portMutex.Lock()
+	for senderKey, sender := range mh.activeSenders {
 		mh.logger.WithField("sender", senderKey).Debug("Closing MIDI sender")
-		closeFunc()
+		if sender.out != nil {
+			_ = sender.out.Close()
+		}
 		delete(mh.activeSenders, senderKey)
 	}
+	mh.portMutex.Unlock()
 
 	// Stop all device listeners and set devices offline
 	mh.mutex.Lock()
@@ -86,6 +226,11 @@ func (mh *MIDIHandler) Stop() {
 
 	for deviceID, stopFunc := range mh.stopFuncs {
 		stopFunc()
+		delete(mh.stopFuncs, deviceID)
+		if in, exists := mh.inPorts[deviceID]; exists {
+			_ = in.Close()
+			delete(mh.inPorts, deviceID)
+		}
 		if device, exists := mh.devices[deviceID]; exists {
 			if err := mh.mqttClient.SetDeviceOffline(device); err != nil {
 				mh.logger.WithError(err).WithField("device_id", deviceID).Error("Failed to set device offline")
@@ -118,38 +263,27 @@ func (mh *MIDIHandler) deviceDiscoveryLoop() {
 		case <-mh.stopChan:
 			return
 		case <-ticker.C:
+			mh.lastLoop.Store(time.Now().UnixNano())
+			if mh.checkALSAClientUsage() {
+				return
+			}
 			mh.scanDevices()
+			mh.lastLoop.Store(time.Now().UnixNano())
 		}
 	}
 }
 
-// senderCleanupLoop periodically cleans up inactive MIDI senders
-func (mh *MIDIHandler) senderCleanupLoop() {
-	defer mh.wg.Done()
-
-	// Clean up senders every 5 minutes
-	ticker := time.NewTicker(5 * time.Minute)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-mh.stopChan:
-			return
-		case <-ticker.C:
-			mh.cleanupInactiveSenders()
-		}
+// checkALSAClientUsage reports a fatal error when the ALSA sequencer client
+// table is nearly full. It returns true if the process should stop scanning.
+func (mh *MIDIHandler) checkALSAClientUsage() bool {
+	cur, max, ok := readALSAClientUsage()
+	if !ok || !alsaClientsNearLimit(cur, max) {
+		return false
 	}
-}
-
-// cleanupInactiveSenders removes MIDI senders that haven't been used recently
-func (mh *MIDIHandler) cleanupInactiveSenders() {
-	mh.mutex.Lock()
-	defer mh.mutex.Unlock()
-
-	// For now, we'll keep senders active as they're lightweight
-	// In the future, we could track last-used timestamps and clean up old ones
-	// This is mainly here as a framework for future improvements
-	mh.logger.WithField("active_senders", len(mh.activeSenders)).Debug("MIDI sender cleanup check completed")
+	err := fmt.Errorf("ALSA sequencer clients near limit (%d of %d)", cur, max)
+	mh.logger.WithError(err).Error("ALSA client table nearly exhausted")
+	mh.reportFatal(err)
+	return true
 }
 
 // listDiscoveredDevices lists all currently discovered MIDI devices
@@ -219,88 +353,206 @@ func (mh *MIDIHandler) listDiscoveredDevices() {
 	}
 }
 
-// getCachedInPorts returns cached input ports or refreshes them if needed
-func (mh *MIDIHandler) getCachedInPorts() []drivers.In {
-	now := time.Now()
-	shouldRefreshPorts := now.Sub(mh.lastPortScan) > mh.config.MIDI.PortScanInterval || len(mh.cachedInPorts) == 0
+// Port enumeration hooks. Tests replace them; production uses the registered
+// driver directly so enumeration errors stay visible (midi.GetInPorts and
+// midi.GetOutPorts discard them and return an empty list).
+var (
+	listInPorts  = func() ([]drivers.In, error) { return drivers.Ins() }
+	listOutPorts = func() ([]drivers.Out, error) { return drivers.Outs() }
+)
 
-	if shouldRefreshPorts {
-		mh.cachedInPorts = midi.GetInPorts()
-		mh.lastPortScan = now
-		mh.logger.Debug("Refreshed MIDI input port list from ALSA")
+// refreshInPorts enumerates input ports. On error it keeps the previous list,
+// reports ALSA exhaustion as fatal and returns false. Caller holds portMutex.
+func (mh *MIDIHandler) refreshInPorts() bool {
+	ins, err := listInPorts()
+	if err != nil {
+		mh.logger.WithError(err).Error("Failed to enumerate MIDI input ports; keeping previous list")
+		if isFatalALSAError(err) {
+			mh.reportFatal(err)
+		}
+		return false
+	}
+	mh.cachedInPorts = mh.filterInPorts(ins)
+	return true
+}
+
+// refreshOutPorts enumerates output ports and closes stale senders first.
+// On error it keeps the previous list and senders. Caller holds portMutex.
+func (mh *MIDIHandler) refreshOutPorts() bool {
+	outs, err := listOutPorts()
+	if err != nil {
+		mh.logger.WithError(err).Error("Failed to enumerate MIDI output ports; keeping previous list")
+		if isFatalALSAError(err) {
+			mh.reportFatal(err)
+		}
+		return false
+	}
+	for key, sender := range mh.activeSenders {
+		if sender.out != nil {
+			_ = sender.out.Close()
+		}
+		delete(mh.activeSenders, key)
+	}
+	mh.cachedOutPorts = mh.filterOutPorts(outs)
+	return true
+}
+
+// filterInPorts drops internal and user-ignored ports.
+func (mh *MIDIHandler) filterInPorts(ins []drivers.In) []drivers.In {
+	kept := make([]drivers.In, 0, len(ins))
+	for _, in := range ins {
+		if mh.config.portIgnored(in.String()) {
+			mh.logger.WithField("port", in.String()).Debug("Ignoring MIDI input port")
+			continue
+		}
+		kept = append(kept, in)
+	}
+	return kept
+}
+
+// filterOutPorts drops internal and user-ignored ports, so commands never go
+// to the bridge's own clients or to a port the user excluded.
+func (mh *MIDIHandler) filterOutPorts(outs []drivers.Out) []drivers.Out {
+	kept := make([]drivers.Out, 0, len(outs))
+	for _, out := range outs {
+		if mh.config.portIgnored(out.String()) {
+			mh.logger.WithField("port", out.String()).Debug("Ignoring MIDI output port")
+			continue
+		}
+		kept = append(kept, out)
+	}
+	return kept
+}
+
+// getCachedInPorts returns cached input ports, refreshing from ALSA only when
+// the external ALSA sequencer client list changes (on Linux) or after
+// PortScanInterval (on non-Linux platforms). Each enumeration through
+// rtmididrv creates an ALSA sequencer client, and frees it only when closing
+// the port succeeds, so enumeration must stay rare.
+func (mh *MIDIHandler) getCachedInPorts() []drivers.In {
+	mh.portMutex.Lock()
+	defer mh.portMutex.Unlock()
+
+	if fp, ok := readALSAClientsFingerprint(); ok {
+		if mh.lastInFingerprint == "" || fp != mh.lastInFingerprint {
+			if mh.refreshInPorts() {
+				mh.lastInFingerprint = fp
+				mh.lastPortScan = time.Now()
+				mh.logger.WithField("count", len(mh.cachedInPorts)).Debug("Refreshed MIDI input port list after ALSA change")
+			}
+		}
+		return mh.cachedInPorts
+	}
+
+	now := time.Now()
+	if now.Sub(mh.lastPortScan) > mh.config.MIDI.PortScanInterval || len(mh.cachedInPorts) == 0 {
+		if mh.refreshInPorts() {
+			mh.lastPortScan = now
+			mh.logger.Debug("Refreshed MIDI input port list")
+		}
 	}
 
 	return mh.cachedInPorts
 }
 
-// getCachedOutPorts returns cached output ports or refreshes them if needed
+// getCachedOutPorts returns cached output ports, refreshing only on ALSA
+// topology changes (Linux) or PortScanInterval (non-Linux).
 func (mh *MIDIHandler) getCachedOutPorts() []drivers.Out {
-	now := time.Now()
-	shouldRefreshPorts := now.Sub(mh.lastOutScan) > mh.config.MIDI.PortScanInterval || len(mh.cachedOutPorts) == 0
+	mh.portMutex.Lock()
+	defer mh.portMutex.Unlock()
 
-	if shouldRefreshPorts {
-		mh.cachedOutPorts = midi.GetOutPorts()
-		mh.lastOutScan = now
-		mh.logger.Debug("Refreshed MIDI output port list from ALSA")
+	if fp, ok := readALSAClientsFingerprint(); ok {
+		if mh.lastOutFingerprint == "" || fp != mh.lastOutFingerprint {
+			if mh.refreshOutPorts() {
+				mh.lastOutFingerprint = fp
+				mh.lastOutScan = time.Now()
+				mh.logger.WithField("count", len(mh.cachedOutPorts)).Debug("Refreshed MIDI output port list after ALSA change")
+			}
+		}
+		return mh.cachedOutPorts
+	}
+
+	now := time.Now()
+	if now.Sub(mh.lastOutScan) > mh.config.MIDI.PortScanInterval || len(mh.cachedOutPorts) == 0 {
+		if mh.refreshOutPorts() {
+			mh.lastOutScan = now
+			mh.logger.Debug("Refreshed MIDI output port list")
+		}
 	}
 
 	return mh.cachedOutPorts
 }
 
-// createManagedSender creates a MIDI sender with proper resource management
+// createManagedSender reuses an existing open MIDI output sender for the port
+// or opens one if none exists, preventing a new ALSA client per message.
 func (mh *MIDIHandler) createManagedSender(out drivers.Out, senderKey string) (func(midi.Message) error, error) {
-	// Check if we already have an active sender for this key
-	if closeFunc, exists := mh.activeSenders[senderKey]; exists {
-		mh.logger.WithField("sender_key", senderKey).Debug("Cleaning up existing MIDI sender before creating new one")
-		closeFunc()
-		delete(mh.activeSenders, senderKey)
+	portKey := out.String()
+	if portKey == "" {
+		portKey = senderKey
 	}
+
+	mh.portMutex.Lock()
+	if existing, exists := mh.activeSenders[portKey]; exists && existing.send != nil {
+		sendFn := existing.send
+		mh.portMutex.Unlock()
+		return sendFn, nil
+	}
+	mh.portMutex.Unlock()
 
 	send, err := midi.SendTo(out)
 	if err != nil {
 		return nil, err
 	}
 
-	// Create a cleanup function for this sender
-	closeFunc := func() {
-		// The midi library doesn't expose a direct close method for senders,
-		// but closing the driver will clean up all resources
-		mh.logger.WithField("sender_key", senderKey).Debug("MIDI sender cleanup completed")
-	}
-
-	// Store the cleanup function
-	mh.activeSenders[senderKey] = closeFunc
-
-	// Wrap the send function to provide automatic cleanup on errors
 	wrappedSend := func(msg midi.Message) error {
 		err := send(msg)
 		if err != nil {
-			// On error, clean up the sender
-			mh.logger.WithError(err).WithField("sender_key", senderKey).Debug("MIDI send failed, cleaning up sender")
-			if closeFunc, exists := mh.activeSenders[senderKey]; exists {
-				closeFunc()
-				delete(mh.activeSenders, senderKey)
+			mh.logger.WithError(err).WithField("sender_key", portKey).Debug("MIDI send failed, closing sender")
+			mh.portMutex.Lock()
+			if s, exists := mh.activeSenders[portKey]; exists {
+				if s.out != nil {
+					_ = s.out.Close()
+				}
+				delete(mh.activeSenders, portKey)
 			}
+			mh.portMutex.Unlock()
 		}
 		return err
 	}
 
+	mh.portMutex.Lock()
+	mh.activeSenders[portKey] = &managedSender{out: out, send: wrappedSend}
+	mh.portMutex.Unlock()
+
 	return wrappedSend, nil
 }
 
-// scanDevices scans for available MIDI devices
+// scanDevices connects newly present MIDI ports and disconnects removed ones.
+// Offline notices are published after the handler lock is released, because a
+// stalled broker blocks a publish for up to mqttOpTimeout and MIDI callbacks
+// need the lock to look up their device.
 func (mh *MIDIHandler) scanDevices() {
-	// Use cached input ports to avoid excessive ALSA client creation
+	// Use cached input ports (refreshed only on ALSA client changes on Linux)
 	ins := mh.getCachedInPorts()
 
+	for _, device := range mh.reconcileDevices(ins) {
+		if err := mh.mqttClient.SetDeviceOffline(device); err != nil {
+			mh.logger.WithError(err).WithField("device_id", device.ID).Error("Failed to publish device offline status")
+		}
+	}
+}
+
+// reconcileDevices updates connections to match ins and returns the devices it
+// removed, which still need an offline notice.
+func (mh *MIDIHandler) reconcileDevices(ins []drivers.In) (removed []*MIDIDevice) {
 	mh.mutex.Lock()
 	defer mh.mutex.Unlock()
 
 	// Track current device IDs
-	currentDevices := make(map[string]bool)
+	currentDevices := make(map[string]bool, len(ins))
 
 	for i, in := range ins {
-		deviceID := mh.generateDeviceID(in.String(), i)
+		deviceID := mh.uniqueDeviceID(ins, i)
 		currentDevices[deviceID] = true
 
 		// Skip if already connected
@@ -311,9 +563,10 @@ func (mh *MIDIHandler) scanDevices() {
 		// Connect to new device
 		if err := mh.connectDevice(in, deviceID); err != nil {
 			mh.logger.WithError(err).WithField("device_id", deviceID).Error("Failed to connect to MIDI device")
-			// If connection fails, force a port refresh on next scan
-			mh.lastPortScan = time.Time{}
-			mh.lastOutScan = time.Time{}
+			if isFatalALSAError(err) {
+				mh.reportFatal(err)
+				return removed
+			}
 			continue
 		}
 
@@ -323,18 +576,45 @@ func (mh *MIDIHandler) scanDevices() {
 	// Remove disconnected devices
 	for deviceID := range mh.stopFuncs {
 		if !currentDevices[deviceID] {
-			mh.disconnectDevice(deviceID)
-			// Force a port refresh after device disconnection
-			mh.lastPortScan = time.Time{}
-			mh.lastOutScan = time.Time{}
+			if device := mh.disconnectDevice(deviceID); device != nil {
+				removed = append(removed, device)
+			}
 		}
 	}
+	return removed
+}
+
+func isFatalALSAError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "Cannot allocate memory") ||
+		strings.Contains(msg, "error creating ALSA sequencer client")
+}
+
+// uniqueDeviceID returns the ID for ins[index]. Ports whose names sanitise to
+// the same ID get a numeric suffix in port order, so the ID stays the same
+// between scans and a scan never mistakes a suffixed device for a removed one.
+func (mh *MIDIHandler) uniqueDeviceID(ins []drivers.In, index int) string {
+	seen := make(map[string]int, index+1)
+	var id string
+	for i := 0; i <= index; i++ {
+		id = mh.generateDeviceID(ins[i].String(), i)
+		n := seen[id]
+		seen[id] = n + 1
+		if n > 0 {
+			id = fmt.Sprintf("%s_%d", id, n)
+		}
+	}
+	return id
 }
 
 // generateDeviceID creates a unique device ID from MIDI device info
 func (mh *MIDIHandler) generateDeviceID(name string, index int) string {
-	// Create a sanitized device ID
-	deviceID := SanitizeEntityID(name)
+	// Build the ID from the port name without ALSA client numbers, so the ID
+	// and the Home Assistant device survive a USB re-enumeration.
+	deviceID := SanitizeEntityID(cleanPortName(name))
 	if deviceID == "" {
 		deviceID = fmt.Sprintf("midi_device_%d", index)
 	}
@@ -342,23 +622,29 @@ func (mh *MIDIHandler) generateDeviceID(name string, index int) string {
 	return deviceID
 }
 
-// connectDevice connects to a MIDI device and sets up event handling
+// connectDevice connects to a MIDI device and sets up event handling.
+// Caller must hold mh.mutex.
 func (mh *MIDIHandler) connectDevice(in drivers.In, deviceID string) error {
-	// Handle device ID collision by appending counter if needed
-	originalDeviceID := deviceID
-	counter := 1
-	for {
-		_, exists := mh.devices[deviceID]
-		if !exists {
-			break
-		}
-		deviceID = fmt.Sprintf("%s_%d", originalDeviceID, counter)
-		counter++
+	if _, exists := mh.devices[deviceID]; exists {
+		return fmt.Errorf("device %s already registered", deviceID)
 	}
 
 	// Create device in Home Assistant
 	device := CreateMIDIDevice(deviceID, in.String(), mh.config)
+
+	// Set up MIDI listening before recording device state so failed connects
+	// never leave orphaned entries behind.
+	stop, err := midi.ListenTo(in, func(msg midi.Message, timestampms int32) {
+		mh.processMIDIMessage(deviceID, msg)
+	})
+	if err != nil {
+		_ = in.Close()
+		return fmt.Errorf("failed to listen to MIDI device: %v", err)
+	}
+
 	mh.devices[deviceID] = device
+	mh.stopFuncs[deviceID] = stop
+	mh.inPorts[deviceID] = in
 
 	// Update existing entities to be read-only if they exist
 	updatedEntities := device.UpdateExistingEntitiesForReadOnly(mh.config)
@@ -369,19 +655,6 @@ func (mh *MIDIHandler) connectDevice(in drivers.In, deviceID string) error {
 		}).Info("Updated existing entities to read-only on device connection")
 	}
 
-	// Delay device registration until first event is sent (entities created)
-	// We'll register (publish availability + subscribe) when the first discovery is published.
-
-	// Set up MIDI listening
-	stop, err := midi.ListenTo(in, func(msg midi.Message, timestampms int32) {
-		mh.processMIDIMessage(deviceID, msg)
-	})
-	if err != nil {
-		return fmt.Errorf("failed to listen to MIDI device: %v", err)
-	}
-
-	mh.stopFuncs[deviceID] = stop
-
 	return nil
 }
 
@@ -391,24 +664,34 @@ func (mh *MIDIHandler) updateExistingDeviceEntities() {
 	defer mh.mutex.Unlock()
 
 	for deviceID, device := range mh.devices {
-		updatedEntities := device.UpdateExistingEntitiesForReadOnly(mh.config)
-
-		if len(updatedEntities) > 0 {
-			mh.logger.WithFields(logrus.Fields{
-				"device_id": deviceID,
-				"entities":  updatedEntities,
-			}).Info("Updated existing entities to read-only")
-
-			// Republish discovery for updated entities
-			for _, entityID := range updatedEntities {
-				mh.publishEntityDiscovery(device, entityID)
-			}
-		}
+		mh.updateDeviceEntitiesReadOnly(deviceID, device)
 	}
 }
 
-// disconnectDevice disconnects from a MIDI device
-func (mh *MIDIHandler) disconnectDevice(deviceID string) {
+func (mh *MIDIHandler) updateDeviceEntitiesReadOnly(deviceID string, device *MIDIDevice) {
+	device.mu.Lock()
+	defer device.mu.Unlock()
+
+	updatedEntities := device.UpdateExistingEntitiesForReadOnly(mh.config)
+	if len(updatedEntities) == 0 {
+		return
+	}
+
+	mh.logger.WithFields(logrus.Fields{
+		"device_id": deviceID,
+		"entities":  updatedEntities,
+	}).Info("Updated existing entities to read-only")
+
+	// Republish discovery for updated entities
+	for _, entityID := range updatedEntities {
+		mh.publishEntityDiscovery(device, entityID)
+	}
+}
+
+// disconnectDevice stops listening to a MIDI device and forgets it. It returns
+// the removed device, if any, so the caller can publish its offline status
+// outside the lock. Caller must hold mh.mutex.
+func (mh *MIDIHandler) disconnectDevice(deviceID string) *MIDIDevice {
 	mh.logger.WithField("device_id", deviceID).Info("Disconnecting MIDI device")
 
 	// Stop listening
@@ -416,18 +699,20 @@ func (mh *MIDIHandler) disconnectDevice(deviceID string) {
 		stopFunc()
 		delete(mh.stopFuncs, deviceID)
 	}
-
-	// Set device as offline instead of removing discovery
-	if device, exists := mh.devices[deviceID]; exists {
-		if err := mh.mqttClient.SetDeviceOffline(device); err != nil {
-			mh.logger.WithError(err).WithField("device_id", deviceID).Error("Failed to publish device offline status")
-		}
-		delete(mh.devices, deviceID)
+	if in, exists := mh.inPorts[deviceID]; exists {
+		_ = in.Close()
+		delete(mh.inPorts, deviceID)
 	}
+
+	device := mh.devices[deviceID]
+	delete(mh.devices, deviceID)
+	return device
 }
 
 // processMIDIMessage processes individual MIDI messages
 func (mh *MIDIHandler) processMIDIMessage(deviceID string, msg midi.Message) {
+	defer mh.recoverPanic("processMIDIMessage")
+
 	mh.mutex.RLock()
 	device, exists := mh.devices[deviceID]
 	mh.mutex.RUnlock()
@@ -435,6 +720,9 @@ func (mh *MIDIHandler) processMIDIMessage(deviceID string, msg midi.Message) {
 	if !exists {
 		return
 	}
+
+	device.mu.Lock()
+	defer device.mu.Unlock()
 
 	// Debug logging for all MIDI messages when debug mode is enabled
 	if mh.config.MIDI.DebugMode {
@@ -653,11 +941,11 @@ func (mh *MIDIHandler) handleRelativeEncoder(device *MIDIDevice, entityID, entit
 		accumulatedChange -= stepSize
 	}
 
-	// Update stored accumulated change
-	device.RelativeEncoders[entityID] = accumulatedChange
-
 	// Create unique timer key
 	timerKey := fmt.Sprintf("%s_%s", device.ID, entityID)
+
+	mh.timerMutex.Lock()
+	device.RelativeEncoders[entityID] = accumulatedChange
 
 	// Cancel existing timer if it exists
 	if timer, exists := mh.encoderTimers[timerKey]; exists {
@@ -669,6 +957,7 @@ func (mh *MIDIHandler) handleRelativeEncoder(device *MIDIDevice, entityID, entit
 	mh.encoderTimers[timerKey] = time.AfterFunc(sendInterval, func() {
 		mh.sendAccumulatedChange(device, entityID, timerKey)
 	})
+	mh.timerMutex.Unlock()
 
 	debugMode := mh.config.GetDeviceDebugMode(device.DeviceName)
 	if debugMode {
@@ -687,8 +976,16 @@ func (mh *MIDIHandler) handleRelativeEncoder(device *MIDIDevice, entityID, entit
 
 // sendAccumulatedChange sends the accumulated change amount for a relative encoder
 func (mh *MIDIHandler) sendAccumulatedChange(device *MIDIDevice, entityID, timerKey string) {
-	// Get the accumulated change
+	defer mh.recoverPanic("sendAccumulatedChange")
+
+	device.mu.Lock()
+	defer device.mu.Unlock()
+
+	mh.timerMutex.Lock()
 	accumulatedChange := device.RelativeEncoders[entityID]
+	device.RelativeEncoders[entityID] = 0
+	delete(mh.encoderTimers, timerKey)
+	mh.timerMutex.Unlock()
 
 	// Only send if there's a change
 	if accumulatedChange != 0 {
@@ -700,9 +997,6 @@ func (mh *MIDIHandler) sendAccumulatedChange(device *MIDIDevice, entityID, timer
 			}).Error("Failed to publish relative encoder change")
 		}
 
-		// Reset the accumulated change
-		device.RelativeEncoders[entityID] = 0
-
 		debugMode := mh.config.GetDeviceDebugMode(device.DeviceName)
 		if debugMode {
 			mh.logger.WithFields(logrus.Fields{
@@ -712,13 +1006,13 @@ func (mh *MIDIHandler) sendAccumulatedChange(device *MIDIDevice, entityID, timer
 			}).Info("DEBUG: Sent relative encoder change and reset accumulator")
 		}
 	}
-
-	// Remove the timer from the map
-	delete(mh.encoderTimers, timerKey)
 }
 
 // updateChordEntity updates the chord entity for a given channel
 func (mh *MIDIHandler) updateChordEntity(device *MIDIDevice, channel uint8) {
+	if !mh.config.MIDI.ChordSensors {
+		return
+	}
 	chordEntityID := fmt.Sprintf("chord_%d", channel)
 	chordEntityName := fmt.Sprintf("Chord Channel %d", channel)
 
@@ -874,8 +1168,53 @@ func (mh *MIDIHandler) publishEntityDiscovery(device *MIDIDevice, entityID strin
 	}
 }
 
+// onDemandEntityPatterns lists the entity IDs that may be created from an MQTT
+// command topic. Each pattern matches the canonical ID the bridge generates for
+// MIDI input, so a command cannot create a second entity for the same control.
+var onDemandEntityPatterns = []struct {
+	re       *regexp.Regexp
+	maxFirst int // Upper bound for the first number (MIDI key or controller), -1 if absent
+	maxChan  int // Upper bound for the channel
+}{
+	{regexp.MustCompile(`^button_light_(\d{3})_(\d{2})$`), 127, 15},
+	{regexp.MustCompile(`^cc_(\d{3})_(\d{2})$`), 127, 15},
+	{regexp.MustCompile(`^pc_(\d{1,2})$`), -1, 15},
+	{regexp.MustCompile(`^pb_(\d{1,2})$`), -1, 15},
+}
+
+// validOnDemandEntityID reports whether entityID is a canonical ID within MIDI
+// ranges. MQTT topics are untrusted input: without this check any client on
+// the broker could create an unbounded number of entities and discovery
+// messages.
+func validOnDemandEntityID(entityID string) bool {
+	for _, p := range onDemandEntityPatterns {
+		match := p.re.FindStringSubmatch(entityID)
+		if match == nil {
+			continue
+		}
+		nums := make([]int, 0, 2)
+		for _, s := range match[1:] {
+			n, err := strconv.Atoi(s)
+			if err != nil {
+				return false
+			}
+			nums = append(nums, n)
+		}
+		if p.maxFirst >= 0 {
+			return nums[0] <= p.maxFirst && nums[1] <= p.maxChan
+		}
+		return nums[0] <= p.maxChan
+	}
+	return false
+}
+
 // createEntityOnDemand creates an entity based on its ID pattern if it doesn't exist
 func (mh *MIDIHandler) createEntityOnDemand(device *MIDIDevice, entityID string) bool {
+	if !validOnDemandEntityID(entityID) {
+		mh.logger.WithField("entity_id", entityID).Warn("Rejected entity ID outside canonical MIDI form or range")
+		return false
+	}
+
 	// Parse entity ID to determine what type of entity to create
 	parts := strings.Split(entityID, "_")
 	if len(parts) < 2 {
@@ -1006,10 +1345,12 @@ func (mh *MIDIHandler) createEntityOnDemand(device *MIDIDevice, entityID string)
 
 // HandleMQTTMessage processes MQTT messages from Home Assistant
 func (mh *MIDIHandler) HandleMQTTMessage(topic string, payload []byte) {
+	defer mh.recoverPanic("HandleMQTTMessage")
+
 	mh.logger.WithFields(logrus.Fields{
 		"topic":   topic,
 		"payload": string(payload),
-	}).Info("Received MQTT command")
+	}).Debug("Received MQTT command")
 
 	// Parse topic to extract bridge, device and entity information
 	// Format: ha-midi/{bridge_id}/{device_id}/{entity_id}/set
@@ -1038,7 +1379,7 @@ func (mh *MIDIHandler) HandleMQTTMessage(topic string, payload []byte) {
 		"device_id": deviceID,
 		"entity_id": entityID,
 		"command":   command,
-	}).Info("Parsed MQTT command")
+	}).Debug("Parsed MQTT command")
 
 	mh.mutex.RLock()
 	device, exists := mh.devices[deviceID]
@@ -1048,6 +1389,9 @@ func (mh *MIDIHandler) HandleMQTTMessage(topic string, payload []byte) {
 		mh.logger.WithField("device_id", deviceID).Warn("Received command for unknown device")
 		return
 	}
+
+	device.mu.Lock()
+	defer device.mu.Unlock()
 
 	// Check if entity exists, create on demand if not
 	entity, exists := device.Entities[entityID]
@@ -1104,7 +1448,7 @@ func (mh *MIDIHandler) sendMIDICommand(device *MIDIDevice, deviceID, entityID st
 		"parts":     parts,
 		"command":   command,
 		"device":    device.DeviceName,
-	}).Info("Processing MIDI command")
+	}).Debug("Processing MIDI command")
 
 	// Handle different entity types
 	switch parts[0] {
@@ -1201,7 +1545,7 @@ func (mh *MIDIHandler) sendButtonLightCommand(device *MIDIDevice, parts []string
 			"type":     "note_on",
 			"velocity": 127,
 			"device":   device.DeviceName,
-		}).Info("Sending button light ON command")
+		}).Debug("Sending button light ON command")
 
 		err = send(msg)
 		if err != nil {
@@ -1232,7 +1576,7 @@ func (mh *MIDIHandler) sendButtonLightCommand(device *MIDIDevice, parts []string
 		"command":     command,
 		"device":      device.DeviceName,
 		"output_port": out.String(),
-	}).Info("Successfully sent button light command")
+	}).Debug("Successfully sent button light command")
 
 	return true
 }
@@ -1246,7 +1590,7 @@ func (mh *MIDIHandler) sendLightOffCommand(device *MIDIDevice, send func(midi.Me
 		"key":     key,
 		"method":  method,
 		"device":  device.DeviceName,
-	}).Info("Sending button light OFF command")
+	}).Debug("Sending button light OFF command")
 
 	switch method {
 	case "note_off":
@@ -1266,7 +1610,7 @@ func (mh *MIDIHandler) sendLightOffCommand(device *MIDIDevice, send func(midi.Me
 			"key":     key,
 			"type":    "note_off",
 			"device":  device.DeviceName,
-		}).Info("Sent NoteOff command")
+		}).Debug("Sent NoteOff command")
 
 	case "velocity_zero":
 		msg := midi.NoteOn(channel, key, 0)
@@ -1285,7 +1629,7 @@ func (mh *MIDIHandler) sendLightOffCommand(device *MIDIDevice, send func(midi.Me
 			"key":     key,
 			"type":    "note_on_vel0",
 			"device":  device.DeviceName,
-		}).Info("Sent NoteOn velocity 0 command")
+		}).Debug("Sent NoteOn velocity 0 command")
 
 	case "velocity_one":
 		msg := midi.NoteOn(channel, key, 1)
@@ -1304,7 +1648,7 @@ func (mh *MIDIHandler) sendLightOffCommand(device *MIDIDevice, send func(midi.Me
 			"key":     key,
 			"type":    "note_on_vel1",
 			"device":  device.DeviceName,
-		}).Info("Sent NoteOn velocity 1 command")
+		}).Debug("Sent NoteOn velocity 1 command")
 
 	case "multi":
 		// Try multiple methods as different devices handle this differently
@@ -1347,7 +1691,7 @@ func (mh *MIDIHandler) sendLightOffCommand(device *MIDIDevice, send func(midi.Me
 			"note_on_vel0_error": err2,
 			"note_on_vel1_error": err3,
 			"note_off_2_error":   err4,
-		}).Info("Sent multiple light OFF methods")
+		}).Debug("Sent multiple light OFF methods")
 
 		// Consider it successful if any method worked
 		if len(errors) == 4 {
@@ -1454,7 +1798,7 @@ func (mh *MIDIHandler) sendControlChangeCommand(device *MIDIDevice, parts []stri
 		"value":       value,
 		"device":      device.DeviceName,
 		"output_port": out.String(),
-	}).Info("Successfully sent control change command")
+	}).Debug("Successfully sent control change command")
 
 	return true
 }
@@ -1529,7 +1873,7 @@ func (mh *MIDIHandler) sendProgramChangeCommand(device *MIDIDevice, parts []stri
 		"program":     program,
 		"device":      device.DeviceName,
 		"output_port": out.String(),
-	}).Info("Successfully sent program change command")
+	}).Debug("Successfully sent program change command")
 
 	return true
 }
@@ -1626,7 +1970,7 @@ func (mh *MIDIHandler) sendPitchBendCommand(device *MIDIDevice, parts []string, 
 		"pitch_bend":  pitchBend,
 		"device":      device.DeviceName,
 		"output_port": out.String(),
-	}).Info("Successfully sent pitch bend command")
+	}).Debug("Successfully sent pitch bend command")
 
 	return true
 }
@@ -1702,7 +2046,7 @@ func (mh *MIDIHandler) sendNoteCommand(parts []string, command string) bool {
 			"key":     key,
 			"command": command,
 			"type":    "note_on",
-		}).Info("Sending note ON command")
+		}).Debug("Sending note ON command")
 	} else if command == "OFF" {
 		msg = midi.NoteOff(uint8(channel), uint8(key))
 		mh.logger.WithFields(logrus.Fields{
@@ -1710,7 +2054,7 @@ func (mh *MIDIHandler) sendNoteCommand(parts []string, command string) bool {
 			"key":     key,
 			"command": command,
 			"type":    "note_off",
-		}).Info("Sending note OFF command")
+		}).Debug("Sending note OFF command")
 	} else {
 		mh.logger.WithFields(logrus.Fields{
 			"command": command,
@@ -1734,7 +2078,7 @@ func (mh *MIDIHandler) sendNoteCommand(parts []string, command string) bool {
 		"channel": channel,
 		"key":     key,
 		"command": command,
-	}).Info("Successfully sent note command")
+	}).Debug("Successfully sent note command")
 
 	return true
 }
@@ -1749,11 +2093,12 @@ func (mh *MIDIHandler) findOutputPortForDevice(device *MIDIDevice) (drivers.Out,
 
 	// First, try to find an exact match by device name
 	for _, out := range outPorts {
-		if out.String() == device.DeviceName {
+		if out.String() == device.DeviceName ||
+			stablePortName(out.String()) == stablePortName(device.DeviceName) {
 			mh.logger.WithFields(logrus.Fields{
 				"device":      device.DeviceName,
 				"output_port": out.String(),
-			}).Info("Found matching output port for device")
+			}).Debug("Found matching output port for device")
 			return out, nil
 		}
 	}
@@ -1767,17 +2112,24 @@ func (mh *MIDIHandler) findOutputPortForDevice(device *MIDIDevice) (drivers.Out,
 			mh.logger.WithFields(logrus.Fields{
 				"device":      device.DeviceName,
 				"output_port": outName,
-			}).Info("Found partial matching output port for device")
+			}).Debug("Found partial matching output port for device")
 			return out, nil
 		}
 	}
 
-	// Fall back to first available port
-	mh.logger.WithFields(logrus.Fields{
-		"device":      device.DeviceName,
-		"output_port": outPorts[0].String(),
-		"reason":      "no matching port found, using first available",
-	}).Warn("Using first available output port for device")
+	// Fall back to first available port. Warn once per device so a busy
+	// control surface cannot flood the journal.
+	mh.portMutex.Lock()
+	_, warned := mh.fallbackWarned[device.DeviceName]
+	mh.fallbackWarned[device.DeviceName] = struct{}{}
+	mh.portMutex.Unlock()
+	if !warned {
+		mh.logger.WithFields(logrus.Fields{
+			"device":      device.DeviceName,
+			"output_port": outPorts[0].String(),
+			"reason":      "no matching port found, using first available",
+		}).Warn("Using first available output port for device")
+	}
 
 	return outPorts[0], nil
 }

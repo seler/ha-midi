@@ -36,3 +36,6 @@ config.yaml
 
 # Log files
 *.log
+
+# Release build output
+dist/

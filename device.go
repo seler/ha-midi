@@ -3,9 +3,9 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // HADevice represents a Home Assistant device
@@ -51,6 +51,10 @@ type HAEntity struct {
 
 // MIDIDevice represents a MIDI device and its entities
 type MIDIDevice struct {
+	// mu serialises all access to the maps and flags below. MIDI callbacks,
+	// MQTT command handlers, encoder timers and reconnect handlers run on
+	// separate goroutines, and concurrent map access is a fatal runtime error.
+	mu                sync.Mutex
 	ID                string
 	Name              string
 	DeviceName        string // Actual device name for configuration lookup
@@ -58,9 +62,17 @@ type MIDIDevice struct {
 	Entities          map[string]*HAEntity
 	EntityStates      map[string]interface{}   // Track current state of each entity to prevent duplicate messages
 	AvailabilityTopic string                   // Common availability topic for all entities of this device
+	BridgeStatusTopic string                   // Bridge-wide status topic, also the MQTT last will topic
 	RelativeEncoders  map[string]int           // Track relative encoder accumulated change amounts
 	CurrentChords     map[uint8]map[uint8]bool // Track currently pressed notes per channel [channel][note] = pressed
 	Registered        bool                     // Whether the device has been registered (first discovery published)
+}
+
+// bridgeStatusTopic returns the topic carrying "online" while the bridge is
+// connected to the broker. The broker publishes "offline" on it through the
+// MQTT last will when the bridge disappears without disconnecting.
+func bridgeStatusTopic(bridgeID string) string {
+	return fmt.Sprintf("ha-midi/%s/status", bridgeID)
 }
 
 // CreateMIDIDevice creates a new MIDI device for Home Assistant
@@ -70,31 +82,9 @@ func CreateMIDIDevice(deviceID, deviceName string, config *Config) *MIDIDevice {
 	// Create unique device identifier that includes bridge ID
 	uniqueDeviceID := fmt.Sprintf("%s_%s", config.Bridge.ID, deviceID)
 
-	// Create a display name that includes the bridge name and cleans up MIDI port info
-	// Clean up common MIDI device name patterns
-	cleanDeviceName := deviceName
-
-	// Remove ALSA port numbers at the end (e.g., " 24:1", " 24")
-	if matched, _ := regexp.MatchString(`\s+\d+(:\d+)?$`, cleanDeviceName); matched {
-		cleanDeviceName = regexp.MustCompile(`\s+\d+(:\d+)?$`).ReplaceAllString(cleanDeviceName, "")
-	}
-
-	// Handle "MANUFACTURER:MANUFACTURER DEVICE" pattern (common in ALSA)
-	if colonIndex := strings.Index(cleanDeviceName, ":"); colonIndex != -1 {
-		beforeColon := strings.TrimSpace(cleanDeviceName[:colonIndex])
-		afterColon := strings.TrimSpace(cleanDeviceName[colonIndex+1:])
-
-		// If the part before colon is a prefix of what comes after, remove the redundant part
-		if strings.HasPrefix(strings.ToLower(afterColon), strings.ToLower(beforeColon)) {
-			cleanDeviceName = afterColon
-		} else {
-			// Otherwise just take what's after the colon as it's likely the device name
-			cleanDeviceName = afterColon
-		}
-	}
-
-	// Create display name with bridge prefix (no colon separator since bridge name should be descriptive)
-	displayName := fmt.Sprintf("%s %s", config.Bridge.Name, cleanDeviceName)
+	// Display name: the bridge name and the port name without the ALSA client
+	// numbers and the "CLIENT:" prefix.
+	displayName := fmt.Sprintf("%s %s", config.Bridge.Name, cleanPortName(deviceName))
 
 	device := &MIDIDevice{
 		ID:         deviceID,
@@ -110,6 +100,7 @@ func CreateMIDIDevice(deviceID, deviceName string, config *Config) *MIDIDevice {
 		Entities:          make(map[string]*HAEntity),
 		EntityStates:      make(map[string]interface{}),
 		AvailabilityTopic: availabilityTopic,
+		BridgeStatusTopic: bridgeStatusTopic(config.Bridge.ID),
 		RelativeEncoders:  make(map[string]int),
 		CurrentChords:     make(map[uint8]map[uint8]bool),
 	}
@@ -382,14 +373,6 @@ func (md *MIDIDevice) GetCurrentChord(channel uint8) string {
 	return ""
 }
 
-// noteToName converts a MIDI note number to note name (e.g., 60 -> "C4")
-func (md *MIDIDevice) noteToName(note uint8) string {
-	noteNames := []string{"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"}
-	octave := int(note)/12 - 1
-	noteName := noteNames[note%12]
-	return fmt.Sprintf("%s%d", noteName, octave)
-}
-
 // UpdateExistingEntitiesForReadOnly updates existing entities to proper editable/read-only state
 func (md *MIDIDevice) UpdateExistingEntitiesForReadOnly(config *Config) []string {
 	var updatedEntities []string
@@ -433,24 +416,89 @@ func (md *MIDIDevice) GetDiscoveryTopic(entityID, entityType, discoveryPrefix, b
 	return fmt.Sprintf("%s/%s/%s_%s_%s/config", discoveryPrefix, entityType, bridgeID, md.ID, entityID)
 }
 
-// GetDiscoveryPayload returns the JSON payload for MQTT discovery
+// availabilityItem is one entry of the Home Assistant availability list.
+type availabilityItem struct {
+	Topic               string `json:"topic"`
+	PayloadAvailable    string `json:"payload_available"`
+	PayloadNotAvailable string `json:"payload_not_available"`
+}
+
+// discoveryEntity is the discovery document for an entity. Home Assistant
+// rejects a document that sets both availability_topic and availability, so
+// the single-topic fields of the embedded HAEntity are cleared and replaced by
+// an availability list. The entity is available only while both the bridge
+// and the device are online.
+type discoveryEntity struct {
+	HAEntity
+	Availability     []availabilityItem `json:"availability,omitempty"`
+	AvailabilityMode string             `json:"availability_mode,omitempty"`
+}
+
+// GetDiscoveryPayload returns the JSON payload for MQTT discovery.
+// The caller must hold md.mu or otherwise own the device.
 func (md *MIDIDevice) GetDiscoveryPayload(entityID string) ([]byte, error) {
 	entity, exists := md.Entities[entityID]
 	if !exists {
 		return nil, fmt.Errorf("entity %s not found", entityID)
 	}
 
-	payload, err := json.Marshal(entity)
+	doc := discoveryEntity{HAEntity: *entity}
+	if entity.AvailabilityTopic != "" {
+		if md.BridgeStatusTopic != "" {
+			doc.Availability = append(doc.Availability, availabilityItem{
+				Topic:               md.BridgeStatusTopic,
+				PayloadAvailable:    "online",
+				PayloadNotAvailable: "offline",
+			})
+		}
+		doc.Availability = append(doc.Availability, availabilityItem{
+			Topic:               entity.AvailabilityTopic,
+			PayloadAvailable:    entity.PayloadAvailable,
+			PayloadNotAvailable: entity.PayloadNotAvailable,
+		})
+		doc.AvailabilityMode = "all"
+		doc.AvailabilityTopic = ""
+		doc.PayloadAvailable = ""
+		doc.PayloadNotAvailable = ""
+	}
+
+	payload, err := json.Marshal(doc)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal entity %s: %v", entityID, err)
 	}
 
-	// Debug log the payload content (only for sensors to avoid spam)
-	if strings.Contains(entityID, "cc_") || strings.Contains(entityID, "pb_") {
-		fmt.Printf("DEBUG: Discovery payload for %s: %s\n", entityID, string(payload))
-	}
-
 	return payload, nil
+}
+
+// discoveryMessage is one discovery topic and payload.
+type discoveryMessage struct {
+	entityID   string
+	entityType string
+	topic      string
+	payload    []byte
+}
+
+// discoveryMessages snapshots the discovery messages for every entity under
+// the device lock. The caller publishes them without holding the lock.
+func (md *MIDIDevice) discoveryMessages(prefix, bridgeID string) ([]discoveryMessage, error) {
+	md.mu.Lock()
+	defer md.mu.Unlock()
+
+	messages := make([]discoveryMessage, 0, len(md.Entities))
+	for entityID := range md.Entities {
+		payload, err := md.GetDiscoveryPayload(entityID)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get discovery payload for %s: %v", entityID, err)
+		}
+		entityType := md.GetEntityType(entityID)
+		messages = append(messages, discoveryMessage{
+			entityID:   entityID,
+			entityType: entityType,
+			topic:      md.GetDiscoveryTopic(entityID, entityType, prefix, bridgeID),
+			payload:    payload,
+		})
+	}
+	return messages, nil
 }
 
 // GetEntityType returns the Home Assistant entity type based on the entity

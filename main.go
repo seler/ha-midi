@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"flag"
+	"fmt"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -19,13 +22,41 @@ type Application struct {
 	midiHandler *MIDIHandler
 	ctx         context.Context
 	cancel      context.CancelFunc
+	fatalChan   chan error
 }
 
-func main() {
-	app := &Application{}
+// version is set at build time with -ldflags "-X main.version=<tag>".
+var version = "dev"
 
-	if err := app.initialize(); err != nil {
+func main() {
+	configPath := flag.String("config", "config.yaml", "path to the configuration file")
+	showVersion := flag.Bool("version", false, "print the version and exit")
+	prune := flag.Bool("prune-stale", false, "remove retained discovery of devices that no longer exist, then exit")
+	dryRun := flag.Bool("dry-run", false, "with -prune-stale, list what would be removed without removing it")
+	flag.Parse()
+
+	if *showVersion {
+		fmt.Println("ha-midi", version)
+		return
+	}
+
+	configureLowMemoryDefaults()
+
+	app := &Application{
+		fatalChan: make(chan error, 1),
+	}
+
+	if err := app.initialize(*configPath); err != nil {
 		logrus.WithError(err).Fatal("Failed to initialize application")
+	}
+
+	if *prune {
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		if err := app.runPrune(ctx, *dryRun); err != nil {
+			logrus.WithError(err).Fatal("Prune failed")
+		}
+		return
 	}
 
 	if err := app.run(); err != nil {
@@ -33,9 +64,20 @@ func main() {
 	}
 }
 
-func (app *Application) initialize() error {
+// configureLowMemoryDefaults keeps heap usage modest on low-RAM SBCs unless
+// overridden explicitly via GOMEMLIMIT or GOGC.
+func configureLowMemoryDefaults() {
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(64 << 20) // 64 MiB soft heap limit
+	}
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(50)
+	}
+}
+
+func (app *Application) initialize(configPath string) error {
 	// Load configuration
-	config, err := LoadConfig("config.yaml")
+	config, err := LoadConfig(configPath)
 	if err != nil {
 		return err
 	}
@@ -52,7 +94,7 @@ func (app *Application) initialize() error {
 		})
 	}
 
-	app.logger.Info("Starting HA-MIDI Bridge")
+	app.logger.WithField("version", version).Info("Starting HA-MIDI Bridge")
 	app.logger.WithFields(logrus.Fields{
 		"mqtt_broker":      config.MQTT.Broker,
 		"mqtt_port":        config.MQTT.Port,
@@ -68,18 +110,30 @@ func (app *Application) initialize() error {
 
 	// Initialize MIDI handler
 	app.midiHandler = NewMIDIHandler(config, app.logger, app.mqttClient)
+	app.midiHandler.SetOnFatal(func(err error) {
+		select {
+		case app.fatalChan <- err:
+		default:
+		}
+	})
+	app.mqttClient.SetOnConnect(app.midiHandler.OnMQTTReconnect)
 
 	return nil
 }
 
 func (app *Application) run() error {
-	// Setup signal handling for graceful shutdown
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+	// SIGINT or SIGTERM cancels ctx, which also interrupts a connection attempt
+	// that is still waiting for the broker.
+	ctx, stop := signal.NotifyContext(app.ctx, syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
 	// Connect to MQTT broker
 	app.logger.Info("Connecting to MQTT broker...")
-	if err := app.mqttClient.Connect(); err != nil {
+	if err := app.mqttClient.Connect(ctx); err != nil {
+		if ctx.Err() != nil {
+			app.logger.Info("Shutdown requested while connecting to MQTT broker")
+			return nil
+		}
 		return err
 	}
 	defer app.mqttClient.Disconnect()
@@ -92,32 +146,59 @@ func (app *Application) run() error {
 	defer app.midiHandler.Stop()
 
 	app.logger.Info("HA-MIDI Bridge is running")
-	app.logger.Info("Press Ctrl+C to exit")
+	if err := notifySystemd("READY=1"); err != nil {
+		app.logger.WithError(err).Warn("Failed to notify systemd of readiness")
+	}
+	defer func() { _ = notifySystemd("STOPPING=1") }()
 
-	// Main loop
-	ticker := time.NewTicker(100 * time.Millisecond)
+	go app.watchdogLoop(ctx)
+
+	select {
+	case <-ctx.Done():
+		app.logger.Info("Received shutdown signal")
+		return nil
+
+	case err := <-app.fatalChan:
+		app.logger.WithError(err).Error("Fatal MIDI/ALSA error, exiting for service restart")
+		return err
+	}
+}
+
+// watchdogLoop feeds the systemd watchdog while the MIDI discovery loop makes
+// progress. When the loop deadlocks or blocks in a driver call the heartbeat
+// stops and systemd restarts the service. It does nothing without WatchdogSec.
+func (app *Application) watchdogLoop(ctx context.Context) {
+	interval := systemdWatchdogInterval()
+	if interval == 0 {
+		return
+	}
+
+	// Discovery runs every ReconnectInterval; allow generous slack for a
+	// slow scan or a 5 second MQTT timeout.
+	maxAge := 3*app.config.MIDI.ReconnectInterval + 30*time.Second
+
+	ticker := time.NewTicker(interval / 2)
 	defer ticker.Stop()
 
 	for {
 		select {
-		case <-app.ctx.Done():
-			return nil
-
-		case sig := <-sigChan:
-			app.logger.WithField("signal", sig).Info("Received shutdown signal")
-			app.cancel()
-			return nil
-
+		case <-ctx.Done():
+			return
 		case <-ticker.C:
-			// Periodic tasks can be added here if needed
-			// For now, the MIDI handler and MQTT client handle their own events
+			if !app.midiHandler.Healthy(maxAge) {
+				app.logger.Error("MIDI discovery loop stalled, withholding watchdog heartbeat")
+				continue
+			}
+			if err := notifySystemd("WATCHDOG=1"); err != nil {
+				app.logger.WithError(err).Warn("Failed to send watchdog heartbeat")
+			}
 		}
 	}
 }
 
 func (app *Application) onMQTTMessage(topic string, payload []byte) {
-	// Forward MQTT messages to MIDI handler for processing
-	app.midiHandler.HandleMQTTMessage(topic, payload)
+	// Hand the command to the worker goroutine so the paho router never blocks
+	app.midiHandler.EnqueueMQTTMessage(topic, payload)
 }
 
 func parseLogLevel(level string) logrus.Level {

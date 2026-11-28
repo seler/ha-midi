@@ -2,10 +2,10 @@ package main
 
 import (
 	"fmt"
-	"io/ioutil"
+	"os"
 	"time"
 
-	"gopkg.in/yaml.v2"
+	"gopkg.in/yaml.v3"
 )
 
 // DeviceConfig represents per-device MIDI configuration
@@ -31,6 +31,8 @@ type Config struct {
 		Password        string `yaml:"password"`
 		ClientID        string `yaml:"client_id"`
 		DiscoveryPrefix string `yaml:"discovery_prefix"`
+		RetainState     *bool  `yaml:"retain_state,omitempty"`
+		TLS             bool   `yaml:"tls"` // Connect with TLS (ssl://) and verify the broker certificate
 	} `yaml:"mqtt"`
 
 	MIDI struct {
@@ -39,6 +41,8 @@ type Config struct {
 		PortScanInterval  time.Duration `yaml:"port_scan_interval"`   // How often to refresh MIDI port list from ALSA (default: 30s)
 		LightOffMethod    string        `yaml:"light_off_method"`     // "note_off", "velocity_zero", "velocity_one", "multi"
 		DebugMode         bool          `yaml:"debug_mode"`           // Log all MIDI inputs for troubleshooting
+		IgnorePorts       []string      `yaml:"ignore_ports"`         // Skip ports whose name contains any of these strings (case-insensitive)
+		ChordSensors      bool          `yaml:"chord_sensors"`        // Publish a chord sensor per channel, derived from the held notes
 		PitchBendMaxValue int16         `yaml:"pitch_bend_max_value"` // Hardware-specific maximum pitch bend value (default: 8191)
 		RelativeEncoders  struct {
 			Enabled        bool          `yaml:"enabled"`         // Enable relative encoder support
@@ -71,9 +75,14 @@ type Config struct {
 // Falls back to global configuration if no device-specific config is found
 func (c *Config) GetDeviceConfig(deviceName string) *DeviceConfig {
 	// Try to find device-specific config
-	for _, deviceConfig := range c.MIDI.Devices {
-		if deviceConfig.Name == deviceName {
-			return &deviceConfig
+	// Match the full ALSA name, the name without client numbers, or the
+	// readable port name, so a configuration survives USB re-enumeration.
+	for i := range c.MIDI.Devices {
+		deviceConfig := &c.MIDI.Devices[i]
+		if deviceConfig.Name == deviceName ||
+			deviceConfig.Name == stablePortName(deviceName) ||
+			deviceConfig.Name == cleanPortName(deviceName) {
+			return deviceConfig
 		}
 	}
 	// Return nil if no device-specific config found - caller should use global config
@@ -136,8 +145,16 @@ func (c *Config) GetDeviceRelativeEncodersDecrementValue(deviceName string) int 
 	return c.MIDI.RelativeEncoders.DecrementValue
 }
 
+// RetainStateMessages returns whether MQTT entity state messages should be retained (default: true)
+func (c *Config) RetainStateMessages() bool {
+	if c.MQTT.RetainState != nil {
+		return *c.MQTT.RetainState
+	}
+	return true
+}
+
 func LoadConfig(filename string) (*Config, error) {
-	data, err := ioutil.ReadFile(filename)
+	data, err := os.ReadFile(filename)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read config file: %v", err)
 	}
@@ -164,8 +181,11 @@ func LoadConfig(filename string) (*Config, error) {
 	if config.MIDI.PitchBendMaxValue == 0 {
 		config.MIDI.PitchBendMaxValue = 8191 // MIDI standard maximum
 	}
-	if config.MIDI.PortScanInterval == 0 {
-		config.MIDI.PortScanInterval = 30 * time.Second // Default to 30 seconds to prevent ALSA resource exhaustion
+	if config.MIDI.ReconnectInterval <= 0 {
+		config.MIDI.ReconnectInterval = 5 * time.Second
+	}
+	if config.MIDI.PortScanInterval <= 0 {
+		config.MIDI.PortScanInterval = 30 * time.Second
 	}
 	// Set relative encoder defaults
 	if config.MIDI.RelativeEncoders.StepSize == 0 {

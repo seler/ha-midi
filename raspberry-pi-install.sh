@@ -1,6 +1,8 @@
 #!/bin/bash
 
-# Raspberry Pi installation script for ha-midi
+# Installation script for ha-midi on Raspberry Pi and other Linux SBCs and PCs.
+# Downloads the release binary for this machine, verifies its checksum and
+# installs it to /usr/local/bin/ha-midi.
 
 set -e
 
@@ -13,7 +15,10 @@ echo "Detected architecture: $ARCH"
 
 # Determine the correct binary
 BINARY_SUFFIX=""
-if [[ "$ARCH" == "aarch64" ]] || [[ "$ARCH" == "arm64" ]]; then
+if [[ "$ARCH" == "x86_64" ]] || [[ "$ARCH" == "amd64" ]]; then
+    BINARY_SUFFIX="linux_amd64"
+    echo "→ Using AMD64 binary"
+elif [[ "$ARCH" == "aarch64" ]] || [[ "$ARCH" == "arm64" ]]; then
     BINARY_SUFFIX="linux_arm64"
     echo "→ Using ARM64 binary"
 elif [[ "$ARCH" == "armv7l" ]] || [[ "$ARCH" == "armhf" ]]; then
@@ -27,33 +32,35 @@ else
     exit 1
 fi
 
-# Check if file exists and its details
+# Report an existing binary. It is replaced only after the new download passes
+# the size and checksum checks, so a failed download leaves it in place.
 if [ -f /usr/local/bin/ha-midi ]; then
     echo
     echo "Existing binary found at /usr/local/bin/ha-midi"
-    echo "File details:"
     file /usr/local/bin/ha-midi || true
-    echo "Size: $(ls -lh /usr/local/bin/ha-midi | awk '{print $5}')"
-    echo
-    echo "This appears to be the wrong architecture. Removing..."
-    sudo rm -f /usr/local/bin/ha-midi
+    echo "Size: $(stat -c%s /usr/local/bin/ha-midi) bytes"
+    echo "It will be replaced after the new binary is verified."
 fi
 
 # Download the correct binary
-RELEASE_URL="https://github.com/seler/ha-midi/releases/latest/download/ha-midi_${BINARY_SUFFIX}"
+RELEASE_BASE="https://github.com/seler/ha-midi/releases/latest/download"
+RELEASE_URL="${RELEASE_BASE}/ha-midi_${BINARY_SUFFIX}"
 echo
 echo "Downloading from: $RELEASE_URL"
 echo
 
 # Create temp directory
 TEMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TEMP_DIR"' EXIT
 cd "$TEMP_DIR"
 
 # Download with curl or wget
 if command -v curl >/dev/null 2>&1; then
-    curl -L -o ha-midi "$RELEASE_URL"
+    curl -fL -o ha-midi "$RELEASE_URL"
+    curl -fL -o checksums.txt "${RELEASE_BASE}/checksums.txt"
 elif command -v wget >/dev/null 2>&1; then
     wget -O ha-midi "$RELEASE_URL"
+    wget -O checksums.txt "${RELEASE_BASE}/checksums.txt"
 else
     echo "ERROR: Neither curl nor wget found. Please install one:"
     echo "  sudo apt-get update && sudo apt-get install -y curl"
@@ -71,15 +78,28 @@ SIZE=$(stat -c%s ha-midi)
 if [ "$SIZE" -lt 1000000 ]; then
     echo "ERROR: Downloaded file is too small (${SIZE} bytes). It might be an error page."
     echo "File content preview:"
-    head -n 5 ha-midi
+    head -c 200 ha-midi | tr -c '[:print:]\n' '?'
+    echo
     exit 1
 fi
 
-echo "Download successful ($(ls -lh ha-midi | awk '{print $5}'))"
+echo "Download successful (${SIZE} bytes)"
 
-# Make executable and move to /usr/local/bin
-chmod +x ha-midi
-sudo mv ha-midi /usr/local/bin/ha-midi
+# Verify the SHA-256 checksum published with the release
+EXPECTED=$(awk -v name="ha-midi_${BINARY_SUFFIX}" '$2 == name {print $1}' checksums.txt)
+ACTUAL=$(sha256sum ha-midi | awk '{print $1}')
+if [ -z "$EXPECTED" ] || [ "$EXPECTED" != "$ACTUAL" ]; then
+    echo "ERROR: Checksum mismatch for ha-midi_${BINARY_SUFFIX}"
+    echo "  expected: ${EXPECTED:-<not listed>}"
+    echo "  actual:   $ACTUAL"
+    exit 1
+fi
+echo "Checksum verified"
+
+# install removes the destination before it writes the new file, so it succeeds
+# while the service runs the old binary. The service keeps the old copy until
+# its next restart.
+sudo install -m 0755 ha-midi /usr/local/bin/ha-midi
 
 echo
 echo "✓ Binary installed to /usr/local/bin/ha-midi"
@@ -89,10 +109,10 @@ echo
 echo "Verifying installation..."
 file /usr/local/bin/ha-midi
 
-# Test if it can run (just show version/help)
+# Test that the binary runs and loads libasound
 echo
-echo "Testing binary (this should show usage info):"
-/usr/local/bin/ha-midi --help 2>&1 || true
+echo "Testing binary:"
+/usr/local/bin/ha-midi --version 2>&1 || echo "Binary did not start. Install libasound2: sudo apt-get install -y libasound2"
 
 # Check for config file
 echo
