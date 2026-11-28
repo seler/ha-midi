@@ -20,20 +20,14 @@ jobs:
             binary_name: ha-midi
 
           # Linux ARM64 (Raspberry Pi 3+/4/5)
-          # Note: Native ARM64 runners require GitHub Team/Enterprise or self-hosted runners
-          # Uncomment below to use native ARM64 runner if available:
-          # - os: ubuntu-22.04-arm64  # Native ARM64 runner
-          #   goos: linux
-          #   goarch: arm64
-          #   binary_name: ha-midi
-          #   use_docker: false
-
-          # Linux ARM64 (cross-compile with Docker)
-          - os: ubuntu-latest
+          # Native build on the Ubuntu 22.04 ARM64 runner. Public repositories
+          # use this runner at no cost. The 22.04 image sets the glibc baseline
+          # to 2.35, the same as the amd64 build.
+          - os: ubuntu-22.04-arm
             goos: linux
             goarch: arm64
             binary_name: ha-midi
-            use_docker: true
+            use_docker: false
 
           # Linux ARMv7 (Raspberry Pi 2, older models)
           - os: ubuntu-latest

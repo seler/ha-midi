@@ -52,7 +52,7 @@ Each [release](https://github.com/seler/ha-midi/releases) carries Linux, macOS a
 | macOS Apple Silicon | `ha-midi_darwin_arm64` | M1 and later Macs |
 | Windows | `ha-midi_windows_amd64.exe` | 64-bit Windows |
 
-The Linux amd64 binary is built on Ubuntu 22.04 and needs glibc 2.35 or later. The arm64 and armv7 binaries are built on Debian 11 and need glibc 2.31 or later. The Linux binaries link dynamically against `libasound2`.
+The Linux amd64 and arm64 binaries are built on Ubuntu 22.04 and need glibc 2.35 or later. The armv7 binary is built on Debian 11 and needs glibc 2.31 or later. The Linux binaries link dynamically against `libasound2`.
 
 The installer script picks the binary for the machine, verifies its SHA-256 checksum and installs it to `/usr/local/bin/ha-midi`. It replaces the existing binary only after the checksum matches:
 
