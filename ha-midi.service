@@ -5,13 +5,20 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-Type=simple
+# The bridge reports readiness after the MQTT connection succeeds and feeds the
+# watchdog while device discovery makes progress. A stalled bridge is restarted.
+Type=notify
+NotifyAccess=main
+WatchdogSec=60
+TimeoutStartSec=infinity
 User=midi
 Group=audio
 ExecStart=/usr/local/bin/ha-midi
 WorkingDirectory=/etc/ha-midi
+Environment="GOMEMLIMIT=64MiB"
 Restart=always
-RestartSec=10
+RestartSec=5
+MemoryMax=128M
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=ha-midi
