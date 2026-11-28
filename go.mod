@@ -1,6 +1,6 @@
 module github.com/seler/ha-midi
 
-go 1.26.0
+go 1.27.4
 
 require (
 	github.com/eclipse/paho.mqtt.golang v1.5.2

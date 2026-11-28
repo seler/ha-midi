@@ -313,7 +313,7 @@ To log every MIDI message, set `midi.debug_mode: true` in `config.yaml`, or `deb
 
 ## Development
 
-Build and test require Go 1.26 or later and a C compiler. On Linux, the ALSA headers are also required (`libasound2-dev` on Debian and Ubuntu):
+Build and test require Go 1.27 or later and a C compiler. On Linux, the ALSA headers are also required (`libasound2-dev` on Debian and Ubuntu):
 
 ```bash
 go vet ./...
